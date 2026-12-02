@@ -1,0 +1,156 @@
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.model_selection import train_test_split, RandomizedSearchCV
+from sklearn.preprocessing import StandardScaler, OneHotEncoder
+from sklearn.compose import ColumnTransformer
+from sklearn.pipeline import Pipeline
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import classification_report, recall_score, roc_auc_score
+from imblearn.over_sampling import SMOTE
+from imblearn.pipeline import Pipeline as ImbPipeline
+from xgboost import XGBClassifier
+
+os.makedirs("outputs", exist_ok=True)
+
+
+def load_and_clean_data(filepath: str = None) -> pd.DataFrame:
+    """Loads dataset or generates synthetic telecom churn data for reproducibility."""
+    if filepath and os.path.exists(filepath):
+        df = pd.read_csv(filepath)
+    else:
+        # Synthetic fallback so the repo runs out-of-the-box
+        np.random.seed(42)
+        n = 3000
+        df = pd.DataFrame({
+            "tenure": np.random.randint(1, 72, n),
+            "monthly_charges": np.random.uniform(20, 120, n),
+            "total_charges": np.random.uniform(50, 8000, n),
+            "support_calls": np.random.poisson(1.5, n),
+            "contract_type": np.random.choice(["Month-to-month", "One year", "Two year"], n, p=[0.55, 0.25, 0.20]),
+            "payment_method": np.random.choice(["Electronic check", "Mailed check", "Bank transfer", "Credit card"], n),
+        })
+        # Introduce missing values and outliers to demonstrate cleaning pipeline
+        df.loc[np.random.choice(n, 50, replace=False), "total_charges"] = np.nan
+        df.loc[np.random.choice(n, 10, replace=False), "monthly_charges"] = 999.0
+
+        # Realistic churn probability
+        churn_prob = (
+            0.1
+            + 0.35 * (df["contract_type"] == "Month-to-month")
+            + 0.08 * df["support_calls"]
+            - 0.004 * df["tenure"]
+        )
+        churn_prob = np.clip(churn_prob, 0.05, 0.90)
+        df["churn"] = np.random.binomial(1, churn_prob)
+
+    # Outlier removal using IQR on numerical columns
+    num_cols = ["tenure", "monthly_charges", "total_charges", "support_calls"]
+    for col in num_cols:
+        Q1 = df[col].quantile(0.25)
+        Q3 = df[col].quantile(0.75)
+        IQR = Q3 - Q1
+        lower, upper = Q1 - 1.5 * IQR, Q3 + 1.5 * IQR
+        df[col] = np.clip(df[col], lower, upper)
+
+    return df
+
+
+def main():
+    df = load_and_clean_data("data/churn.csv")
+    X = df.drop("churn", axis=1)
+    y = df["churn"]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    num_features = ["tenure", "monthly_charges", "total_charges", "support_calls"]
+    cat_features = ["contract_type", "payment_method"]
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", Pipeline([
+                ("imputer", SimpleImputer(strategy="median")),
+                ("scaler", StandardScaler())
+            ]), num_features),
+            ("cat", Pipeline([
+                ("imputer", SimpleImputer(strategy="most_frequent")),
+                ("encoder", OneHotEncoder(handle_unknown="ignore"))
+            ]), cat_features)
+        ]
+    )
+
+    # 1. Baseline Model (Logistic Regression without rebalancing)
+    baseline = Pipeline([
+        ("prep", preprocessor),
+        ("clf", LogisticRegression(max_iter=1000, random_state=42))
+    ])
+    baseline.fit(X_train, y_train)
+    base_preds = baseline.predict(X_test)
+    print(f"Baseline Recall: {recall_score(y_test, base_preds):.2%}")
+
+    # 2. Random Forest with SMOTE Rebalancing
+    rf_pipeline = ImbPipeline([
+        ("prep", preprocessor),
+        ("smote", SMOTE(random_state=42)),
+        ("clf", RandomForestClassifier(n_estimators=150, random_state=42))
+    ])
+    rf_pipeline.fit(X_train, y_train)
+    rf_preds = rf_pipeline.predict(X_test)
+    print(f"Random Forest (SMOTE) Recall: {recall_score(y_test, rf_preds):.2%}")
+
+    # 3. Hyperparameter-Tuned XGBoost with SMOTE
+    xgb_pipeline = ImbPipeline([
+        ("prep", preprocessor),
+        ("smote", SMOTE(random_state=42)),
+        ("clf", XGBClassifier(eval_metric="logloss", random_state=42))
+    ])
+
+    param_dist = {
+        "clf__n_estimators": [100, 200, 300],
+        "clf__max_depth": [3, 5, 7],
+        "clf__learning_rate": [0.01, 0.05, 0.1],
+        "clf__scale_pos_weight": [1, 2, 3]
+    }
+
+    search = RandomizedSearchCV(
+        xgb_pipeline, param_distributions=param_dist, n_iter=10,
+        scoring="recall", cv=3, random_state=42, n_jobs=-1
+    )
+    search.fit(X_train, y_train)
+
+    best_model = search.best_estimator_
+    xgb_preds = best_model.predict(X_test)
+    xgb_probs = best_model.predict_proba(X_test)[:, 1]
+
+    print(f"\nTuned XGBoost Recall: {recall_score(y_test, xgb_preds):.2%}")
+    print(f"Tuned XGBoost ROC-AUC: {roc_auc_score(y_test, xgb_probs):.4f}")
+    print("\nClassification Report:\n", classification_report(y_test, xgb_preds))
+
+    # 4. Extract & Plot Feature Importance
+    feature_names = (
+        num_features
+        + list(best_model.named_steps["prep"]
+               .named_transformers_["cat"]
+               .named_steps["encoder"]
+               .get_feature_names_out(cat_features))
+    )
+    importances = best_model.named_steps["clf"].feature_importances_
+    indices = np.argsort(importances)
+
+    plt.figure(figsize=(10, 6))
+    plt.title("Customer Churn - Feature Importances (XGBoost)")
+    plt.barh(range(len(indices)), importances[indices], color="#2b5c8f", align="center")
+    plt.yticks(range(len(indices)), [feature_names[i] for i in indices])
+    plt.xlabel("Relative Importance")
+    plt.tight_layout()
+    plt.savefig("outputs/feature_importance.png", dpi=300)
+    print("Saved feature importance plot to outputs/feature_importance.png")
+
+
+if __name__ == "__main__":
+    main()
