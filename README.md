@@ -20,8 +20,13 @@ Customer acquisition costs significantly more than retention. This project build
 ## Project Structure
 
 customer-churn-prediction-xgboost/
-├── data/                   # Raw/processed datasets 
-├── outputs/                # Generated evaluation charts 
-├── train_churn_model.py    # End-to-end preprocessing, training & evaluation script
-├── requirements.txt        # Project dependencies
-└── README.md               # Project documentation
+├── data/                   
+# Raw/processed datasets 
+├── outputs/                
+# Generated evaluation charts 
+├── train_churn_model.py    
+# End-to-end preprocessing, training & evaluation script
+├── requirements.txt        
+# Project dependencies
+└── README.md              
+# Project documentation
